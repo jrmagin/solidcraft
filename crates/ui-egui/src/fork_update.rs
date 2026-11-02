@@ -1,7 +1,8 @@
 //! Fork (jrmagin): updates for this self-built copy. The release updater ([`crate::update`]) never
 //! checks a build from source, so a copy built from a git checkout (`<repo>/target/release/`) gets
-//! its own "Nach Updates suchen" pill in the application bar instead. It fetches the original
-//! repository's `main` (the `upstream` remote), lists what is new, and on confirmation closes
+//! its own "Nach Updates suchen" pill in the application bar instead. It fetches the fork's `main`
+//! (the `origin` remote, changes made on another PC) and the original repository's `main` (the
+//! `upstream` remote), lists what is new in either, and on confirmation closes
 //! SolidCraft and runs a script in a console window: merge `origin/main` (own changes from the fork), merge `upstream/main`, build, push to the
 //! fork (`origin`), start the new build. A failed step leaves the previous build in place and
 //! starts it again.
@@ -31,6 +32,8 @@ struct Found {
     behind: usize,
     /// Their subjects (first parent, generated-file commits left out), newest first.
     subjects: Vec<String>,
+    /// Subjects of the commits on `origin/main` (the own fork) that this checkout lacks, newest first.
+    own: Vec<String>,
     /// The version number on `upstream/main`.
     upstream_version: Option<String>,
     /// The release notes of that version, when it differs from this build's.
@@ -114,8 +117,10 @@ fn release_notes(http: Option<&crate::update::HttpGet>, version: &str) -> Option
     (!notes.is_empty()).then(|| notes.chars().take(64 * 1024).collect())
 }
 
-/// Fetch `upstream` and compare it with this checkout (runs on a background thread).
+/// Fetch `origin` and `upstream` and compare them with this checkout (runs on a background thread).
 fn check(repo: &Path, http: Option<&crate::update::HttpGet>) -> Result<Found, String> {
+    git(repo, &["fetch", "origin", "--quiet"])?;
+    let own = git(repo, &["log", "--first-parent", "--format=%s", "HEAD..origin/main"])?.lines().map(str::to_string).collect();
     git(repo, &["fetch", "upstream", "--quiet"])?;
     let behind = git(repo, &["rev-list", "--count", "HEAD..upstream/main"])?.trim().parse::<usize>().map_err(|e| e.to_string())?;
     let subjects: Vec<String> = git(repo, &["log", "--first-parent", "--format=%s", "HEAD..upstream/main"])?
@@ -127,20 +132,45 @@ fn check(repo: &Path, http: Option<&crate::update::HttpGet>) -> Result<Found, St
     let upstream_version = git(repo, &["show", "upstream/main:Cargo.toml"]).ok().as_deref().and_then(cargo_version);
     let notes = upstream_version.as_deref().filter(|v| *v != crate::update::current_version()).and_then(|v| release_notes(http, v));
     let assessment = (!subjects.is_empty()).then(|| assess(&subjects));
-    Ok(Found { behind, subjects, upstream_version, notes, dirty, assessment })
+    Ok(Found { behind, subjects, own, upstream_version, notes, dirty, assessment })
 }
 
-/// Claude Code as the Claude desktop app ships it: the newest
-/// `%APPDATA%\Claude\claude-code\<version>\<build>\claude.exe`.
+impl Found {
+    /// Whether the fork or the original has something this checkout lacks.
+    fn has_news(&self) -> bool {
+        self.behind > 0 || !self.own.is_empty()
+    }
+}
+
+/// Claude Code as the Claude desktop app ships it: the newest `claude-code\<version>\<build>\claude.exe`
+/// under `%APPDATA%\Claude` or, where the app keeps its data per profile,
+/// `%LOCALAPPDATA%\Claude-Data\<profile>`.
 fn claude_exe() -> Option<PathBuf> {
-    let root = PathBuf::from(std::env::var_os("APPDATA")?).join("Claude").join("claude-code");
-    let newest = std::fs::read_dir(&root)
-        .ok()?
+    let mut roots = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        roots.push(PathBuf::from(appdata).join("Claude").join("claude-code"));
+    }
+    if let Some(profiles) = std::env::var_os("LOCALAPPDATA").and_then(|l| std::fs::read_dir(PathBuf::from(l).join("Claude-Data")).ok()) {
+        roots.extend(profiles.filter_map(|e| e.ok()).map(|e| e.path().join("claude-code")));
+    }
+    newest_claude(&roots)
+}
+
+/// The `claude.exe` of the highest `<root>\<version>\<build>\` across `roots`; a version folder
+/// without one is skipped.
+fn newest_claude(roots: &[PathBuf]) -> Option<PathBuf> {
+    roots
+        .iter()
+        .filter_map(|root| std::fs::read_dir(root).ok())
+        .flatten()
         .filter_map(|e| e.ok())
         .filter_map(|e| Some((semver::Version::parse(&e.file_name().to_string_lossy()).ok()?, e.path())))
-        .max_by(|a, b| a.0.cmp(&b.0))?
-        .1;
-    std::fs::read_dir(newest).ok()?.filter_map(|e| e.ok()).map(|e| e.path().join("claude.exe")).find(|p| p.exists())
+        .filter_map(|(version, dir)| {
+            let exe = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path().join("claude.exe")).find(|p| p.exists())?;
+            Some((version, exe))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, exe)| exe)
 }
 
 /// How long Claude Code may take to answer before it is stopped.
@@ -249,7 +279,8 @@ pub fn button(app: &mut SolveApp, ui: &mut egui::Ui, span: egui::Rect, labeled: 
     repo()?;
     let (rect, response) =
         crate::toolbar::offer_pill(ui, span, labeled, &["Nach Updates suchen", "Updates"], TAB_ROOM, "update", "titlebar:fork_update")?;
-    let clicked = response.on_hover_text("Im Original nach neuen Änderungen suchen und die eigene Fassung damit neu bauen").clicked();
+    let clicked =
+        response.on_hover_text("In deinem Fork und im Original nach neuen Änderungen suchen und die eigene Fassung damit neu bauen").clicked();
     if let Ok(mut s) = state().lock() {
         if clicked {
             s.open = !s.open;
@@ -276,8 +307,8 @@ fn window(app: &mut SolveApp, ctx: &egui::Context, s: &mut State) {
         Phase::Done(Ok(f)) => Some(f.clone()),
         _ => None,
     };
-    let offer = found.as_ref().is_some_and(|f| f.behind > 0);
-    let can_update = found.as_ref().is_some_and(|f| f.behind > 0 && f.dirty.is_empty());
+    let offer = found.as_ref().is_some_and(Found::has_news);
+    let can_update = found.as_ref().is_some_and(|f| f.has_news() && f.dirty.is_empty());
     let (ok, cancel) = if offer { ("Jetzt aktualisieren", "Später") } else { ("", "Schließen") };
     let t = Tokens::get();
     let id = egui::Id::new("sc_fork_update");
@@ -288,18 +319,33 @@ fn window(app: &mut SolveApp, ctx: &egui::Context, s: &mut State) {
                 Phase::Idle | Phase::Checking(_) => {
                     ui_kit::text(
                         ui,
-                        "Suche im Original nach neuen Änderungen und lasse sie von Claude übersetzen und bewerten (bis zu einer Minute) …",
+                        "Suche in deinem Fork und im Original nach neuen Änderungen und lasse die des Originals von Claude übersetzen und bewerten (bis zu einer Minute) …",
                         ui_kit::Text::Report("checking", false),
                     );
                 }
                 Phase::Done(Err(e)) => {
                     ui_kit::text(ui, &format!("Die Suche ist fehlgeschlagen: {e}"), ui_kit::Text::Report("failed", true));
                 }
-                Phase::Done(Ok(f)) if f.behind == 0 => {
-                    ui_kit::text(ui, &format!("Deine Fassung ist auf dem neuesten Stand des Originals (Version {current})."), ui_kit::Text::Report("current", false));
+                Phase::Done(Ok(f)) if !f.has_news() => {
+                    ui_kit::text(
+                        ui,
+                        &format!("Deine Fassung ist auf dem neuesten Stand deines Forks und des Originals (Version {current})."),
+                        ui_kit::Text::Report("current", false),
+                    );
                 }
                 Phase::Done(Ok(f)) => {
-                    ui_kit::text(ui, &format!("Im Original gibt es {} neue Änderungen seit deinem Stand.", f.behind), ui_kit::Text::Report("available", false));
+                    if !f.own.is_empty() {
+                        ui_kit::text(
+                            ui,
+                            &format!("In deinem Fork gibt es {} eigene Änderungen, die hier noch fehlen (zum Beispiel vom anderen PC).", f.own.len()),
+                            ui_kit::Text::Report("own", false),
+                        );
+                    }
+                    if f.behind > 0 {
+                        ui_kit::text(ui, &format!("Im Original gibt es {} neue Änderungen seit deinem Stand.", f.behind), ui_kit::Text::Report("available", false));
+                    } else {
+                        ui_kit::text(ui, "Im Original gibt es nichts Neues.", ui_kit::Text::Note("upstream_current"));
+                    }
                     let version = match f.upstream_version.as_deref() {
                         Some(v) if v != current => format!("Neue Versionsnummer: {v} (deine Fassung: {current})"),
                         _ => format!("Die Versionsnummer bleibt {current}."),
@@ -319,6 +365,12 @@ fn window(app: &mut SolveApp, ctx: &egui::Context, s: &mut State) {
                     ui_kit::list_frame(ui, "fork_changes", |ui| {
                         ui.set_width(ui.available_width());
                         egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                            for subject in f.own.iter().take(MAX_LISTED) {
+                                ui_kit::text(ui, &format!("• Eigene: {subject}"), ui_kit::Text::Note("own_change"));
+                            }
+                            if f.own.len() > MAX_LISTED {
+                                ui_kit::text(ui, &format!("… und {} weitere eigene", f.own.len() - MAX_LISTED), ui_kit::Text::Note("own_more"));
+                            }
                             if let Some(notes) = &f.notes {
                                 crate::update::markdown(ui, notes, &t);
                                 ui.add_space(8.0);
@@ -477,6 +529,22 @@ mod tests {
         let logged_out = r#"{"is_error":true,"result":"Not logged in · Please run /login"}"#;
         assert!(parse_assessment(logged_out.as_bytes()).err().is_some_and(|e| e.contains("nicht angemeldet")));
         assert!(parse_assessment(b"kein json").is_err());
+    }
+
+    #[test]
+    fn finds_the_newest_claude_across_profiles() {
+        let base = std::env::temp_dir().join(format!("sc-fork-update-claude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (roaming, profile) = (base.join("roaming"), base.join("profile"));
+        for dir in [roaming.join("2.1.9").join("a"), profile.join("2.1.30").join("b"), profile.join("3.0.0").join("c")] {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        std::fs::write(roaming.join("2.1.9").join("a").join("claude.exe"), b"").unwrap();
+        std::fs::write(profile.join("2.1.30").join("b").join("claude.exe"), b"").unwrap();
+        // 3.0.0 has no claude.exe (an unfinished download), so 2.1.30 wins.
+        let found = newest_claude(&[roaming, profile.clone(), base.join("missing")]);
+        assert_eq!(found, Some(profile.join("2.1.30").join("b").join("claude.exe")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
