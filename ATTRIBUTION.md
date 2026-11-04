@@ -784,6 +784,7 @@ Original SolidCraft drawings, Open for owner review; no runtime assignments.
 | `assets/locales/pending/sketch-offset-instances.json` | SolidCraft contributors | Original offset instance-count label and translations | MIT OR Apache-2.0 |
 | assets/icons/ui/design/svg/flat/settings_profile.svg | SolidCraft contributors | single-colour application/navigation icon master (64 grid), original analytic head and shoulder geometry for settings profiles | MIT OR Apache-2.0 |
 | tests/kernel-cases/import/4561-convert-box-mesh-with-a-zero-area-triangle/box-degenerate.stl | SolidCraft contributors | synthetic ASCII STL written by hand: a box with one zero-area triangle, for the kernel regression case of tangency-labs/solidcraft#4561 | MIT OR Apache-2.0 |
+| assets/icons/app/windows/exports/solidcraft-executable-eigene-fassung.ico | SolidCraft contributors; orange recolour by jrmagin | Orange recolour of assets/icons/app/windows/exports/solidcraft-executable.ico, marks the self-built fork copy | MIT OR Apache-2.0 |
 
 ## Code adapted from sibling projects
 
