@@ -15,15 +15,20 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
 
 use crate::SolveApp;
-use crate::theme::Tokens;
+use solidcraft_theme::Tokens;
 use crate::ui_kit;
 
 /// The original repository's GitHub API, for the release notes of a new version number.
 const RELEASE_API: &str = "https://api.github.com/repos/tangency-labs/solidcraft/releases/tags/v";
 /// At most this many changes are listed; the rest are counted.
 const MAX_LISTED: usize = 60;
-/// Room the pill's long label leaves for the document tabs (as the release updater's).
-const TAB_ROOM: f32 = 300.0;
+/// The pill's long label; the application bar measures it to reserve the pill's slot.
+pub const LABEL: &str = "Nach Updates suchen";
+
+/// Whether this copy shows the pill: it was built in a git checkout.
+pub fn available() -> bool {
+    repo().is_some()
+}
 
 /// What a check found.
 #[derive(Clone)]
@@ -277,8 +282,8 @@ fn start_check(app: &SolveApp, s: &mut State) {
 /// None (nothing drawn) for a copy not built in a git checkout.
 pub fn button(app: &mut SolveApp, ui: &mut egui::Ui, span: egui::Rect, labeled: bool) -> Option<egui::Rect> {
     repo()?;
-    let (rect, response) =
-        crate::toolbar::offer_pill(ui, span, labeled, &["Nach Updates suchen", "Updates"], TAB_ROOM, "update", "titlebar:fork_update")?;
+    // The bar reserves the pill's slot (`LABEL` in `toolbar::app_bar`'s offers), so it keeps no tab room of its own.
+    let (rect, response) = crate::toolbar::offer_pill(ui, span, labeled, &[LABEL, "Updates"], 0.0, "update", "titlebar:fork_update", false)?;
     let clicked =
         response.on_hover_text("In deinem Fork und im Original nach neuen Änderungen suchen und die eigene Fassung damit neu bauen").clicked();
     if let Ok(mut s) = state().lock() {
@@ -311,7 +316,7 @@ fn window(app: &mut SolveApp, ctx: &egui::Context, s: &mut State) {
     let can_update = found.as_ref().is_some_and(|f| f.has_news() && f.dirty.is_empty());
     let (ok, cancel) = if offer { ("Jetzt aktualisieren", "Später") } else { ("", "Schließen") };
     let t = Tokens::get();
-    let id = egui::Id::new("sc_fork_update");
+    let id = egui::Id::unique("sc_fork_update");
     let (closed, answer) =
         ui_kit::Window::new(id, "update", "Updates für die eigene Fassung").cards(1.7).actions(ok, cancel, None).show(ctx, can_update, |ui| {
             let current = crate::update::current_version();
